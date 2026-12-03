@@ -34,6 +34,28 @@ export class PlanLimitError extends Error {
   }
 }
 
+// The sentence to show for a failed request's JSON body. `detail` is usually a
+// string, but FastAPI answers a request body that fails validation with 422 and
+// `detail` as a list of {loc, msg} objects. That list went straight into
+// `new Error()`, and the admin's password reset alerted "[object Object]".
+export function errorMessage(body) {
+  const detail = body?.detail;
+  if (typeof detail === 'string' && detail) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    return detail
+      .map((item) => {
+        const msg = item?.msg || 'Invalid value';
+        // loc is ['body', 'password'] and the like; 'body' says nothing useful.
+        const field = Array.isArray(item?.loc)
+          ? item.loc.filter((part) => part !== 'body').join('.')
+          : '';
+        return field ? `${field}: ${msg}` : msg;
+      })
+      .join('; ');
+  }
+  return 'Request failed';
+}
+
 export async function apiFetch(endpoint, options = {}) {
   const token = localStorage.getItem('token');
   const headers = {
@@ -70,7 +92,7 @@ export async function apiFetch(endpoint, options = {}) {
     if (response.status === 402 && error.error === 'plan_limit') {
       throw new PlanLimitError(error);
     }
-    throw new Error(error.detail || 'Request failed');
+    throw new Error(errorMessage(error));
   }
 
   return response.json();
