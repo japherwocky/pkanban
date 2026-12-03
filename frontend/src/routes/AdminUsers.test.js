@@ -1,10 +1,19 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 
 const list = vi.fn();
 const update = vi.fn();
+const resetPassword = vi.fn();
 vi.mock('../lib/api.js', () => ({
-  api: { admin: { users: { list: (...a) => list(...a), update: (...a) => update(...a) } } },
+  api: {
+    admin: {
+      users: {
+        list: (...a) => list(...a),
+        update: (...a) => update(...a),
+        resetPassword: (...a) => resetPassword(...a),
+      },
+    },
+  },
 }));
 
 import AdminUsers from './AdminUsers.svelte';
@@ -17,8 +26,15 @@ const USERS = [
 beforeEach(() => {
   list.mockReset();
   update.mockReset();
+  resetPassword.mockReset();
   list.mockResolvedValue(USERS);
   update.mockResolvedValue({});
+  resetPassword.mockResolvedValue({ ok: true });
+  vi.stubGlobal('alert', vi.fn());
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 async function openEdit(name) {
@@ -93,5 +109,24 @@ describe('AdminUsers plan control', () => {
     await fireEvent.change(within(dialog).getByLabelText('Plan'), { target: { value: 'pro' } });
 
     expect(within(dialog).queryByRole('note')).toBeNull();
+  });
+});
+
+describe('AdminUsers password reset', () => {
+  it('sends the new password as a string, not wrapped in an object', async () => {
+    // It used to pass {password}, which api.js wrapped again: the server got
+    // {"password": {"password": "..."}}, answered 422, and the admin saw
+    // "Failed to reset password: [object Object]".
+    render(AdminUsers);
+    const card = (await screen.findByRole('heading', { name: 'bob' })).closest('.user-card');
+    await fireEvent.click(within(card).getByRole('button', { name: 'Reset Password' }));
+    const dialog = await screen.findByRole('dialog');
+
+    await fireEvent.input(within(dialog).getByLabelText('New Password'), {
+      target: { value: 'hunter22' },
+    });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Reset Password' }));
+
+    expect(resetPassword).toHaveBeenCalledWith(2, 'hunter22');
   });
 });

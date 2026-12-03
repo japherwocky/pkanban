@@ -95,6 +95,38 @@ describe('apiFetch - errors', () => {
 
     await expect(apiFetch('/api/boards')).rejects.toThrow('Request failed');
   });
+
+  it('turns a validation error list into a sentence, not [object Object]', async () => {
+    // FastAPI's 422: detail is a list of objects, one per bad field.
+    fetch.mockResolvedValue(jsonResponse({
+      detail: [
+        { type: 'string_type', loc: ['body', 'password'], msg: 'Input should be a valid string', input: {} },
+        { type: 'missing', loc: ['body', 'email'], msg: 'Field required' },
+      ],
+    }, { ok: false, status: 422 }));
+    const { apiFetch } = await freshApi();
+
+    const error = await apiFetch('/api/x', { method: 'POST' }).catch((e) => e);
+
+    expect(error.message).toBe('password: Input should be a valid string; email: Field required');
+  });
+});
+
+describe('errorMessage', () => {
+  it.each([
+    [{ detail: 'Board not found' }, 'Board not found'],
+    [{ detail: [{ loc: ['query', 'q'], msg: 'Field required' }] }, 'query.q: Field required'],
+    [{ detail: [{ msg: 'Bad' }] }, 'Bad'],
+    [{ detail: [{}] }, 'Invalid value'],
+    [{ detail: [] }, 'Request failed'],
+    [{ detail: '' }, 'Request failed'],
+    [{ detail: { nested: true } }, 'Request failed'],
+    [{}, 'Request failed'],
+    [null, 'Request failed'],
+  ])('%j -> %s', async (body, expected) => {
+    const { errorMessage } = await freshApi();
+    expect(errorMessage(body)).toBe(expected);
+  });
 });
 
 describe('apiFetch - plan limits', () => {
@@ -226,6 +258,17 @@ describe('api surface', () => {
     const [url, opts] = fetch.mock.calls[0];
     expect(url).toBe('/api/cards/reorder');
     expect(JSON.parse(opts.body)).toEqual({ cards: [{ id: 1, position: 0 }, { id: 2, position: 1 }] });
+  });
+
+  it('sends an admin password reset as {password: <string>}', async () => {
+    fetch.mockResolvedValue(jsonResponse({ ok: true }));
+    const { api } = await freshApi();
+
+    await api.admin.users.resetPassword(5, 'hunter22');
+
+    const [url, opts] = fetch.mock.calls[0];
+    expect(url).toBe('/api/admin/users/5/reset-password');
+    expect(JSON.parse(opts.body)).toEqual({ password: 'hunter22' });
   });
 });
 

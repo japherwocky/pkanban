@@ -111,9 +111,8 @@
     if (!resetPasswordForUser || !resetPasswordNewPassword.trim()) return;
 
     try {
-      await api.admin.users.resetPassword(resetPasswordForUser.id, {
-        password: resetPasswordNewPassword,
-      });
+      // resetPassword wraps the string in {password} itself.
+      await api.admin.users.resetPassword(resetPasswordForUser.id, resetPasswordNewPassword);
       showResetPasswordModal = false;
       resetPasswordForUser = null;
       resetPasswordNewPassword = '';
