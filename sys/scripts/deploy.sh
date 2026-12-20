@@ -89,6 +89,30 @@ git_pull() {
     echo "Code updated ($PREVIOUS_SHA -> $(git rev-parse HEAD))"
 }
 
+# Function to check the files that only root may install
+check_root_files() {
+    echo -e "${YELLOW}⚙️ Checking systemd unit and nginx config...${NC}"
+
+    if bash $DEPLOY_DIR/sys/scripts/root-files.sh --check; then
+        return 0
+    fi
+
+    # Deliberately fatal. Carrying on would restart on the stale unit and
+    # report success, which is the exact failure this step exists to end: an
+    # EnvironmentFile line sat in the repo for weeks while the running service
+    # knew nothing about it, so /opt/pkanban/.env was never read and signup
+    # sent no mail while looking healthy.
+    #
+    # Never install.sh here: it deletes $DEPLOY_DIR, the database included.
+    echo ""
+    echo -e "${RED}❌ Deploy stopped: this commit changes files that belong to root.${NC}"
+    echo "The previous version is still running. Read the differences above, then:"
+    echo "  sudo bash $DEPLOY_DIR/sys/scripts/root-files.sh"
+    echo "and deploy again, by re-running the GitHub job or with:"
+    echo "  sudo -u pkanban bash $DEPLOY_DIR/sys/scripts/deploy.sh"
+    exit 1
+}
+
 # Function to update dependencies
 update_dependencies() {
     echo -e "${YELLOW}📦 Installing Python dependencies...${NC}"
@@ -176,158 +200,11 @@ run_migrations() {
     echo "Migrations complete"
 }
 
-# Function to install the systemd unit when it has changed
-install_unit() {
-    echo -e "${YELLOW}⚙️ Checking systemd unit...${NC}"
-
-    REPO_UNIT="$DEPLOY_DIR/sys/systemd/pkanban.service"
-    LIVE_UNIT="/etc/systemd/system/pkanban.service"
-
-    if [ ! -f "$REPO_UNIT" ]; then
-        echo "No unit file in the repo, skipping"
-        return 0
-    fi
-
-    # The common case: nothing to do, and no sudo needed to find that out.
-    if cmp -s "$REPO_UNIT" "$LIVE_UNIT"; then
-        echo "Unit unchanged"
-        return 0
-    fi
-
-    if [ -f "$LIVE_UNIT" ]; then
-        echo "Installed unit differs from the repo:"
-        diff "$LIVE_UNIT" "$REPO_UNIT" || true
-    else
-        echo "No unit installed yet, installing for the first time"
-    fi
-
-    # -n so a missing sudoers rule fails immediately instead of blocking on a
-    # password prompt that nothing can answer.
-    if sudo -n cp "$REPO_UNIT" "$LIVE_UNIT" 2>/dev/null &&
-       sudo -n systemctl daemon-reload 2>/dev/null; then
-        echo "Unit installed, systemd reloaded"
-        return 0
-    fi
-
-    # Deliberately fatal. Restarting now would come up on the stale unit and
-    # report success, which is the exact failure this step exists to end: an
-    # EnvironmentFile line sat in the repo for weeks while the running service
-    # knew nothing about it, so /opt/pkanban/.env was never read and signup
-    # sent no mail while looking healthy.
-    echo -e "${RED}❌ Cannot install the unit -- deploy user lacks sudo rights${NC}"
-    echo ""
-    echo "Grant them once, as root:"
-    echo "  cat > /etc/sudoers.d/pkanban-restart <<'EOF'"
-    echo "pkanban ALL=(ALL) NOPASSWD: /bin/systemctl restart pkanban"
-    echo "pkanban ALL=(ALL) NOPASSWD: /bin/systemctl daemon-reload"
-    echo "pkanban ALL=(ALL) NOPASSWD: /bin/cp $REPO_UNIT $LIVE_UNIT"
-    echo "EOF"
-    echo "  chmod 440 /etc/sudoers.d/pkanban-restart"
-    echo ""
-    echo "Or apply this one change by hand and re-run the deploy:"
-    echo "  sudo cp $REPO_UNIT $LIVE_UNIT"
-    echo "  sudo systemctl daemon-reload"
-    echo ""
-    echo "Check what is currently permitted with: sudo -n -l"
-    exit 1
-}
-
-# Function to install the nginx config when it has changed
-install_nginx_config() {
-    echo -e "${YELLOW}🌐 Checking nginx config...${NC}"
-
-    REPO_CONF="$DEPLOY_DIR/sys/nginx/pkanban.pearachute.com.conf"
-    LIVE_CONF="/etc/nginx/sites-available/pkanban.pearachute.com.conf"
-
-    if [ ! -f "$REPO_CONF" ]; then
-        echo "No nginx config in the repo, skipping"
-        return 0
-    fi
-
-    # The common case: nothing to do, and no sudo needed to find that out.
-    if cmp -s "$REPO_CONF" "$LIVE_CONF"; then
-        echo "Nginx config unchanged"
-        return 0
-    fi
-
-    if [ -f "$LIVE_CONF" ]; then
-        echo "Installed nginx config differs from the repo:"
-        diff "$LIVE_CONF" "$REPO_CONF" || true
-    else
-        echo "No nginx config installed yet, installing for the first time"
-    fi
-
-    print_nginx_sudoers_help() {
-        echo ""
-        echo "Grant them once, as root:"
-        echo "  cat > /etc/sudoers.d/pkanban-nginx <<'EOF'"
-        echo "pkanban ALL=(ALL) NOPASSWD: /bin/cp $REPO_CONF $LIVE_CONF"
-        echo "pkanban ALL=(ALL) NOPASSWD: /usr/sbin/nginx -t"
-        echo "pkanban ALL=(ALL) NOPASSWD: /bin/systemctl reload nginx"
-        echo "EOF"
-        echo "  chmod 440 /etc/sudoers.d/pkanban-nginx"
-        echo ""
-        echo "Or apply this one change by hand and re-run the deploy:"
-        echo "  sudo cp $REPO_CONF $LIVE_CONF"
-        echo "  sudo nginx -t && sudo systemctl reload nginx"
-        echo ""
-        echo "Check what is currently permitted with: sudo -n -l"
-    }
-
-    # -n so a missing sudoers rule fails immediately instead of blocking on a
-    # password prompt that nothing can answer.
-    #
-    # Deliberately fatal, same as install_unit above: this step exists because
-    # a config change (like PR #28's rate limiting) could otherwise sit
-    # unapplied on the box indefinitely while the deploy reports success.
-    if ! sudo -n cp "$REPO_CONF" "$LIVE_CONF" 2>/dev/null; then
-        echo -e "${RED}❌ Cannot install the nginx config -- deploy user lacks sudo rights${NC}"
-        print_nginx_sudoers_help
-        exit 1
-    fi
-
-    # Unlike the systemd unit, a bad config must never reach `systemctl reload`
-    # -- that would take the site down. Test what's now on disk first; if sudo
-    # itself blocked the test (no NOPASSWD rule yet), nginx never runs at all
-    # and its output has no "nginx:" lines, which is how we tell that apart
-    # from a real config error below.
-    # The `if` guards the assignment against `set -e`: a bare
-    # `X=$(cmd)` with a failing cmd would abort the script right here,
-    # before NGINX_TEST_STATUS is ever read below.
-    if NGINX_TEST_OUTPUT=$(sudo -n nginx -t 2>&1); then
-        NGINX_TEST_STATUS=0
-    else
-        NGINX_TEST_STATUS=$?
-    fi
-
-    if [ $NGINX_TEST_STATUS -ne 0 ] && ! echo "$NGINX_TEST_OUTPUT" | grep -q "^nginx:"; then
-        echo -e "${RED}❌ Cannot test the nginx config -- deploy user lacks sudo rights${NC}"
-        echo "$NGINX_TEST_OUTPUT"
-        print_nginx_sudoers_help
-        exit 1
-    fi
-
-    if [ $NGINX_TEST_STATUS -ne 0 ]; then
-        echo -e "${RED}❌ New nginx config failed validation -- NOT reloading:${NC}"
-        echo "$NGINX_TEST_OUTPUT"
-        echo "The previous config is still live in the running nginx process."
-        echo "Fix $REPO_CONF and re-run the deploy."
-        exit 1
-    fi
-
-    if ! sudo -n systemctl reload nginx 2>/dev/null; then
-        echo -e "${RED}❌ Cannot reload nginx -- deploy user lacks sudo rights${NC}"
-        print_nginx_sudoers_help
-        exit 1
-    fi
-
-    echo "Nginx config installed and reloaded"
-}
-
 # Function to restart service
 restart_service() {
     echo -e "${YELLOW}🔄 Restarting pkanban service...${NC}"
-    sudo systemctl restart pkanban
+    # The one thing this user may do as root. See root-files.sh.
+    sudo -n systemctl restart pkanban
     sleep 2
 
     # Check if service is running
@@ -349,26 +226,21 @@ main() {
     echo -e "${GREEN}Step 1: Pull updates${NC}"
     git_pull
 
-    echo -e "${GREEN}Step 2: Update dependencies${NC}"
+    # Before the dependencies, the bundle or the database change, so that
+    # stopping here leaves the running service as it was.
+    echo -e "${GREEN}Step 2: Check the files root installs${NC}"
+    check_root_files
+
+    echo -e "${GREEN}Step 3: Update dependencies${NC}"
     update_dependencies
 
-    echo -e "${GREEN}Step 3: Build frontend${NC}"
+    echo -e "${GREEN}Step 4: Build frontend${NC}"
     build_frontend
 
-    echo -e "${GREEN}Step 4: Run migrations${NC}"
+    echo -e "${GREEN}Step 5: Run migrations${NC}"
     run_migrations
 
-    # Before the restart, so the restart is what picks up a changed unit.
-    echo -e "${GREEN}Step 5: Install systemd unit${NC}"
-    install_unit
-
-    # Also before the restart -- reloading nginx is independent of the pkanban
-    # service restart below, but keeping config changes together with the
-    # restart step means a deploy either applies everything or fails loudly.
-    echo -e "${GREEN}Step 6: Install nginx config${NC}"
-    install_nginx_config
-
-    echo -e "${GREEN}Step 7: Restart service${NC}"
+    echo -e "${GREEN}Step 6: Restart service${NC}"
     restart_service
 
     echo ""

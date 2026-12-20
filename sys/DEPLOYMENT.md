@@ -82,11 +82,10 @@ sudo -u pkanban /opt/pkanban/venv/bin/python /opt/pkanban/manage.py user-create 
 ### 5. Systemd Service
 
 ```bash
-# Copy service file
-sudo cp /opt/pkanban/sys/systemd/pkanban.service /etc/systemd/system/
+# Install the unit, and the sudoers rule that lets a deploy restart it
+sudo bash /opt/pkanban/sys/scripts/root-files.sh
 
 # Enable and start service
-sudo systemctl daemon-reload
 sudo systemctl enable pkanban
 sudo systemctl start pkanban
 ```
@@ -134,8 +133,8 @@ an install from before that line existed, reinstall the unit so your settings
 actually reach the service:
 
 ```bash
-sudo cp /opt/pkanban/sys/systemd/pkanban.service /etc/systemd/system/
-sudo systemctl daemon-reload && sudo systemctl restart pkanban
+sudo bash /opt/pkanban/sys/scripts/root-files.sh
+sudo systemctl restart pkanban
 ```
 
 Confirm what the running service actually has:
@@ -323,6 +322,44 @@ sudo -u pkanban bash -c "cd frontend && npm install && npm run build"
 # Restart service
 sudo systemctl restart pkanban
 ```
+
+A merge to `main` does this by itself once CI passes:
+`.github/workflows/deploy-production.yml` runs `sys/scripts/deploy.sh` on the
+server as the `pkanban` user.
+
+### When a commit changes the unit or the nginx config
+
+The deploy stops, leaves the previous version running, and shows the
+differences. Read them, then on the server:
+
+```bash
+sudo bash /opt/pkanban/sys/scripts/root-files.sh
+```
+
+and deploy again, with *Re-run failed jobs* on GitHub or
+`sudo -u pkanban bash /opt/pkanban/sys/scripts/deploy.sh`.
+
+`root-files.sh` installs `sys/systemd/pkanban.service` and the config in
+`sys/nginx/`, reloads systemd and nginx, and puts the old nginx config back if
+`nginx -t` refuses the new one. It does not restart the service; the deploy
+does. With `--check` it only compares, and needs no root.
+
+Do not use `install.sh` for this. It is for an empty server, and starts by
+deleting `/opt/pkanban`, the database included.
+
+A person does this because the `pkanban` user must not be able to. It owns the
+checkout, so a sudoers rule letting it install a unit from there would let it
+write one that runs as root. The only thing it may do as root is
+`systemctl restart pkanban`:
+
+```bash
+sudo -l -U pkanban    # as root: what it may do
+```
+
+For the same reason, anything run as root out of `/opt/pkanban` is only as
+trustworthy as that user. If you have cause to doubt it, run `root-files.sh`
+from a fresh clone somewhere else: it installs the files of the checkout it is
+in.
 
 ### Database Management
 
