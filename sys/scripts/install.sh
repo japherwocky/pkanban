@@ -164,11 +164,10 @@ setup_database() {
     fi
 }
 
-# Function to setup systemd service
+# Function to setup systemd service, and the sudoers rule for restarting it
 setup_systemd() {
-    echo -e "${YELLOW}⚙️ Setting up systemd service...${NC}"
-    cp $DEPLOY_DIR/sys/systemd/pkanban.service /etc/systemd/system/
-    systemctl daemon-reload
+    echo -e "${YELLOW}⚙️ Setting up systemd service and sudoers...${NC}"
+    bash $DEPLOY_DIR/sys/scripts/root-files.sh
     systemctl enable pkanban
     # Restart service if it's already running to pick up config changes
     if systemctl is-active --quiet pkanban; then
@@ -185,43 +184,6 @@ setup_nginx() {
     cp $DEPLOY_DIR/sys/nginx/pkanban.pearachute.com.conf /etc/nginx/sites-available/
     ln -sf /etc/nginx/sites-available/pkanban.pearachute.com.conf /etc/nginx/sites-enabled/
     echo "Nginx config installed (SSL pending certbot)"
-}
-
-# Function to setup sudoers for pkanban user
-setup_sudoers() {
-    echo -e "${YELLOW}🔐 Setting up sudoers permissions...${NC}"
-
-    # Three narrowly scoped rules, no blanket NOPASSWD:
-    #   restart          - what deploy.sh has always needed
-    #   daemon-reload    - and the cp below, so deploy.sh can install a changed
-    #   cp <exact args>    unit itself. Without these a unit edit reaches the
-    #                      repo and the box but never the running service, and
-    #                      says nothing about it -- which is how EnvironmentFile
-    #                      went unapplied long enough for /opt/pkanban/.env to be
-    #                      silently ignored.
-    #
-    # The cp rule pins both paths, so it grants exactly "install this project's
-    # unit file" and not "copy anything anywhere". Note it does let anyone who
-    # can write $DEPLOY_DIR/sys/systemd/pkanban.service choose what the unit
-    # says, including User=root -- acceptable here only because pushing to main
-    # already runs arbitrary code as this user. Do not widen it further.
-    cat > /etc/sudoers.d/pkanban-restart <<EOF
-pkanban ALL=(ALL) NOPASSWD: /bin/systemctl restart pkanban
-pkanban ALL=(ALL) NOPASSWD: /bin/systemctl daemon-reload
-pkanban ALL=(ALL) NOPASSWD: /bin/cp $DEPLOY_DIR/sys/systemd/pkanban.service /etc/systemd/system/pkanban.service
-EOF
-    chmod 440 /etc/sudoers.d/pkanban-restart
-
-    # A malformed sudoers file locks out every rule in it, including the
-    # restart that deploys depend on. Fail the install rather than discover
-    # that on the next deploy.
-    if ! visudo -c -f /etc/sudoers.d/pkanban-restart; then
-        echo -e "${RED}Sudoers file is invalid, removing it${NC}"
-        rm -f /etc/sudoers.d/pkanban-restart
-        exit 1
-    fi
-
-    echo "Sudoers configured - pkanban can restart, daemon-reload, and install the unit"
 }
 
 # Function to setup SSL with Let's Encrypt
@@ -355,7 +317,6 @@ main() {
     echo -e "${GREEN}Step 6: Service configuration${NC}"
     setup_systemd
     setup_nginx
-    setup_sudoers
 
     echo -e "${GREEN}Step 7: SSL setup${NC}"
     setup_ssl
